@@ -14,7 +14,8 @@ PumpkinSpice and StyleMiiU are just forks of the same plugin.
 - Aroma with the [WiiUPluginLoaderBackend](https://github.com/wiiu-env/WiiUPluginLoaderBackend) and the
   [ContentRedirectionModule](https://github.com/wiiu-env/ContentRedirectionModule) in
   `sd:/wiiu/environments/aroma/modules`.
-- The `titles` folder (EULA text, app icons) needs ContentRedirectionModule API version 2 or newer.
+- The `titles` folder (EULA text, app icons), Shuffle music and the Music list need ContentRedirectionModule API
+  version 2 or newer.
 - StyleMiiU (the plugin Themiify uses) is switched off. Both change the Wii U Menu, so while PumpkinSpice is enabled
   it renames `stylemiiu.wps` in the same plugins folder to `stylemiiu.wps1`. StyleMiiU is still loaded until the
   next boot, so on that boot the theme isn't applied and the config menu shows "StyleMiiU switched off: theme applies
@@ -34,7 +35,8 @@ on it's a regular theme. It only rebuilds the console's region (from the running
 shares. If the default version of a file on the console isn't the one the package was made from that file gets skipped
 and logged. If the rebuild fails or the console gets turned off during it nothing happens and the .ps gets tried again
 on the next restart. To update a theme just put the new .ps in its folder and the old theme gets deleted once the new
-one is in place. The format is in docs/PS-FORMAT.md.
+one is in place. Your music-volume.txt and any .bps or other .ps files still in the folder are kept. The format is in
+docs/PS-FORMAT.md.
 
 I make packages with my tool LatteLab from a theme folder laid out like below and the default files of each region it
 covers. LatteLab can also rebuild a package the same way. The format code is in lib/wiiumenu and it's shared with
@@ -161,8 +163,10 @@ Open the plugin config menu (L, DPAD Down and Minus on the GamePad):
   it's on the Theme and Autostart theme settings aren't used.
 - **Music**: a song from your themes or `sd:/wiiu/pumpkinspice/music` that plays over every theme ("Theme's own" plays
   the theme's music). New songs get ready at the next Menu start. While Shuffle music is on it isn't used.
-- **App icons and EULA**: loads the theme's `titles` folder. Off, only `content` is loaded (one layer), for a console
-  where the Wii U Menu still stops at startup with the theme on.
+- **Shuffle music**: a random song from your themes or `sd:/wiiu/pumpkinspice/music` every time the Wii U Menu starts.
+  Your theme's sound effects stay the same.
+- **App icons and EULA**: loads the theme's `titles` folder. Off, only `content` is loaded, for a console where the
+  Wii U Menu still stops at startup with the theme on.
 - **Advanced settings**: **Autostart theme** (Off, or the theme the selector starts by itself) and **Skip "Preparing
   theme..." screen** (the autostart theme starts with no screen; off by default). Advanced settings also has **Theme
   selector at every Menu start** (the selector shows at every Menu start except restarts from the config menu;
@@ -185,6 +189,9 @@ At each boot the last boot's log moves to `log-previous.txt` (so the log of a bo
 are deleted.
 
 ## Changes
+**v1.5.3**
+- Bug Fixing, Happy New Years!
+
 **v1.5.2**
 - PumpkinSpice can now play songs that have the stream file inside the cafe_barista_men.bfsar, which is another way to do cafes now
 - New songs now get ready at every Menu start and not only when Shuffle Music is on, so a song you add to the music

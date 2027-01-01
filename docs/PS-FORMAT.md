@@ -41,7 +41,7 @@ Every node has `path` and `op`.
 
 | `op` | Fields | Result |
 | --- | --- | --- |
-| `add` | `data` | the blob as it is (the theme's own file; replaces a stock file of that name) |
+| `add` | `data`, `crc` | the blob as it is (the theme's own file; replaces a stock file of that name) |
 | `patch` | `stock_crc`, `data` | the stock file with the BPS patch in the blob applied |
 | `archive` | `stock_crc`, `children` | the stock archive (SARC, or Yaz0-compressed SARC) with each child node applied to its members |
 | `remove` | | the member is left out (inside archives only) |
@@ -49,9 +49,11 @@ Every node has `path` and `op`.
 - `path` of a top-level node: `content/...` (the Wii U Menu's `/vol/content/...`) or
   `titles/<first 8 digits>/<last 8 digits>/...` of a title ID (the console's
   `/vol/storage_mlc01/<sys|usr>/title/<first 8>/<last 8>/...`; system titles, first 8 digits `0005001x` and
-  `00050030`, are in `sys`). `path` of a child node: the member's name in its archive (as stored, e.g. `blyt/LoungeScaleMeter.bflyt`).
+  `00050030`, are in `sys`). A path with `..`, an empty part, a backslash or a colon is refused. `path` of a child node: the member's name in its archive (as stored, e.g. `blyt/LoungeScaleMeter.bflyt`).
 - `stock_crc`: CRC32 (as in BPS and zip) of the stock file or member, as 8 hex digits. A BPS patch also checks its
   source itself; the `archive` check stops early when the stock archive is not the one the package was made from.
+- `crc`: optional, CRC32 of an `add` node's blob, as 8 hex digits. If it doesn't match, the package is damaged. Older
+  packages don't have it and aren't checked.
 
 ### Rebuilding an `archive` node
 
@@ -72,14 +74,14 @@ a node without it is for every region. LatteLab sets it from the path:
 
 | Path | Region |
 | --- | --- |
-| `content/Eu<language>/...`, `content/Us<language>/...`, `content/Jp<language>/...` | EUR, USA, JPN |
+| any path with an `Eu<language>`, `Us<language>` or `Jp<language>` folder in it, the EULA's included | EUR, USA, JPN |
 | `titles/00050010/<last 8 digits>/...`, `titles/00050030/<last 8 digits>/...` (apps, applets) | the 6th of the last 8 digits: `0` JPN, `1` USA, `2` EUR (e.g. `10047200` EUR, `1001210A` USA) |
-| everything else (`content/Common/...`, system data such as the EULA's `0005001b/10050000`) | all |
+| everything else (`content/Common/...`) | all |
 
 PumpkinSpice takes the console's region from the running Wii U Menu's title ID (`00050010-10040000` JPN,
 `-10040100` USA, `-10040200` EUR) and rebuilds only that region's nodes and the shared ones. A `patch` or `archive`
-node whose stock file is still missing is skipped; a `stock_crc` or BPS source check that fails skips that file with a
-log line, so a package made from another Menu version never produces a broken file.
+node is skipped when its stock file is missing or its `stock_crc` doesn't match. Any other error means the package is
+damaged: nothing is installed and the `.ps` stays. The same goes for a package where no file matches.
 
 ## On the console
 

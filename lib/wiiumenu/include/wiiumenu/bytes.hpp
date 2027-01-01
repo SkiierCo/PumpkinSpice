@@ -17,13 +17,18 @@ public:
     using std::runtime_error::runtime_error;
 };
 
+// throws unless [o, o + n) is inside b (written so it can't wrap where std::size_t is 32 bits, as on the console)
+inline void need(ByteView b, std::size_t o, std::size_t n, const char* what = "read past end") {
+    if (o > b.size() || n > b.size() - o) throw FormatError(what);
+}
+
 inline std::uint16_t read_u16(ByteView b, std::size_t o, bool be) {
-    if (o + 2 > b.size()) throw FormatError("read past end");
+    need(b, o, 2);
     return be ? std::uint16_t(b[o] << 8 | b[o + 1]) : std::uint16_t(b[o + 1] << 8 | b[o]);
 }
 
 inline std::uint32_t read_u32(ByteView b, std::size_t o, bool be) {
-    if (o + 4 > b.size()) throw FormatError("read past end");
+    need(b, o, 4);
     return be ? (std::uint32_t(b[o]) << 24 | std::uint32_t(b[o + 1]) << 16 | std::uint32_t(b[o + 2]) << 8 | b[o + 3])
               : (std::uint32_t(b[o + 3]) << 24 | std::uint32_t(b[o + 2]) << 16 | std::uint32_t(b[o + 1]) << 8 | b[o]);
 }

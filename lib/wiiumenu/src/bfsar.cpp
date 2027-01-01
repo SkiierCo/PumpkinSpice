@@ -16,7 +16,7 @@ struct R {
     std::uint32_t u32(std::size_t o) const { return read_u32(b, o, true); }
     std::int32_t s32(std::size_t o) const { return std::int32_t(read_u32(b, o, true)); }
     std::string magic(std::size_t o) const {
-        if (o + 4 > b.size()) return "";
+        if (o > b.size() || b.size() - o < 4) return "";
         return std::string(reinterpret_cast<const char*>(b.data() + o), 4);
     }
 };
@@ -88,7 +88,8 @@ Archive read(ByteView data) {
         const std::size_t e = st + 4 + 12 * i;
         const std::size_t off = st + std::size_t(r.s32(e + 4));
         const std::uint32_t len = r.u32(e + 8);
-        if (!len || off + len > data.size()) throw FormatError("bad BFSAR string");
+        if (!len) throw FormatError("bad BFSAR string");
+        need(data, off, len, "bad BFSAR string");
         a.strings.emplace_back(reinterpret_cast<const char*>(data.data() + off), len - 1);
     }
     auto name = [&](const std::map<int, std::uint32_t>& o) -> std::string {
@@ -105,6 +106,7 @@ Archive read(ByteView data) {
         const std::size_t ro = o + std::size_t(r.s32(o + 4));
         if (ty == 0x220D) {
             f.external = true;
+            need(data, ro, 1, "BFSAR file path out of range");
             std::size_t z = ro;
             while (z < data.size() && data[z]) ++z;
             f.path.assign(reinterpret_cast<const char*>(data.data() + ro), z - ro);
@@ -113,6 +115,7 @@ Archive read(ByteView data) {
             f.size = r.u32(ro + 8);
             if (off >= 0) {
                 f.offset = l.file_block + 8 + std::size_t(off);
+                need(data, *f.offset, f.size, "BFSAR file runs past the end of the archive");
                 f.magic = r.magic(*f.offset);
             }
         }
@@ -135,6 +138,8 @@ Archive read(ByteView data) {
                 it.file = r.u32(e);
                 it.size = r.u32(e + 12);
                 const std::size_t pos = fs + 8 + std::size_t(r.s32(e + 8));
+                // offset -1: the group only names the file, which is stored elsewhere (other apps' archives do this)
+                if (r.s32(e + 8) >= 0) need(data, pos, it.size, "BFSAR group file runs past the end of the archive");
                 it.magic = r.magic(pos);
                 if (it.magic == "FWAR") it.wave_count = r.u32(sections(r, pos).at(0x6800) + 8);
                 items.push_back(it);
@@ -235,6 +240,7 @@ Bytes add_stream(ByteView data, const std::string& sound, const std::string& tem
     const auto blocks = sections(r, 0);
     const std::size_t info = blocks.at(0x2001), file_blk = blocks.at(0x2002);
     const std::uint32_t info_size = r.u32(info + 4);
+    need(data, info, info_size, "BFSAR INFO block is truncated");
     const std::size_t body = info + 8;
 
     // new data appended to INFO: file table with one more entry, then the new file info
@@ -253,6 +259,7 @@ Bytes add_stream(ByteView data, const std::string& sound, const std::string& tem
         put(add, 4 + 8 * std::size_t(i) + 4, std::uint32_t(std::int64_t(target) - std::int64_t(new_table)));
     }
     const std::size_t path_rel = std::size_t(r.s32(ext_info + 4));          // where the path sits inside a file info
+    need(data, ext_info, path_rel, "external file info is out of range");
     Bytes fi(data.begin() + std::ptrdiff_t(ext_info), data.begin() + std::ptrdiff_t(ext_info + path_rel));
     fi.insert(fi.end(), path.begin(), path.end());
     fi.push_back(0);
@@ -537,6 +544,7 @@ Bytes splice_wave(ByteView in, const WarcCopy& c, std::uint32_t wave, const Byte
         if (i != wave && o > own && (next < 0 || o < next)) next = o;
     }
     const std::size_t old_span = next >= 0 ? wbody + std::size_t(next) - start : old_size;
+    need(in, start, old_span, "wave data runs past the end of the archive");
     // shift for everything after the old span: a multiple of 32 bytes, so all later data keeps its alignment
     const std::int64_t d = std::int64_t(wave_bytes.size()) - std::int64_t(old_span);
     const std::int64_t s = d >= 0 ? (d + 31) / 32 * 32 : -((-d) / 32 * 32);
@@ -702,6 +710,7 @@ Bytes copy_wave(ByteView data, std::uint32_t wave_archive, std::uint32_t wave, B
     if (from_wave >= fr.u32(fs.at(0x6800) + 8)) throw FormatError("source wave " + std::to_string(from_wave) + " out of range");
     const std::size_t e = fs.at(0x6800) + 12 + 12 * std::size_t(from_wave);
     const std::size_t p = fs.at(0x6801) + 8 + std::size_t(fr.s32(e + 4));
+    need(from, p, fr.u32(e + 8), "source wave runs past the end of its archive");
     const Bytes bytes(from.begin() + std::ptrdiff_t(p), from.begin() + std::ptrdiff_t(p + fr.u32(e + 8)));
     if (fr.magic(p) != "FWAV") throw FormatError("source wave is not a BFWAV");
     return put_wave(data, wave_archive, wave, [&](const R&, std::size_t) { return bytes; });
@@ -757,7 +766,8 @@ Bytes embed_file(ByteView data, std::uint32_t file, ByteView bytes, std::size_t 
     if (!info_e || !file_e) throw FormatError("BFSAR blocks missing");
     const std::size_t info = r.u32(info_e + 4), info_size = r.u32(info_e + 8);
     const std::size_t file_blk = r.u32(file_e + 4), file_size = r.u32(file_e + 8);
-    if (file_blk + file_size != data.size()) throw FormatError("the FILE block isn't the last thing in the archive");
+    need(data, info, info_size, "BFSAR INFO block is truncated");
+    if (file_blk > data.size() || file_size != data.size() - file_blk) throw FormatError("the FILE block isn't the last thing in the archive");
     const std::size_t ft = l.refs.at(0x2106);
     if (file >= r.u32(ft)) throw FormatError("no file " + std::to_string(file));
     const std::size_t entry = ft + 4 + 8 * std::size_t(file);
@@ -819,6 +829,7 @@ Bytes unembed_file(ByteView data, std::uint32_t file, const std::string& path) {
     }
     const std::size_t info = r.u32(info_e + 4), info_size = r.u32(info_e + 8);
     const std::size_t file_blk = r.u32(file_e + 4), file_size = r.u32(file_e + 8);
+    need(data, info, info_size, "BFSAR INFO block is truncated");
     const std::size_t ft = l.refs.at(0x2106);
     const std::vector<std::size_t> infos = table(r, ft);
     if (file >= infos.size() || r.u16(infos[file]) != 0x220C) throw FormatError("file " + std::to_string(file) + " isn't internal");
@@ -833,6 +844,7 @@ Bytes unembed_file(ByteView data, std::uint32_t file, const std::string& path) {
     // the new external info (an existing one up to its path, then `path`) appended to INFO, which grows by a multiple
     // of 4 KB so the FILE block keeps its alignment
     const std::size_t path_rel = std::size_t(r.s32(ext_info + 4));
+    need(data, ext_info, path_rel, "external file info is out of range");
     Bytes fi(data.begin() + std::ptrdiff_t(ext_info), data.begin() + std::ptrdiff_t(ext_info + path_rel));
     fi.insert(fi.end(), path.begin(), path.end());
     fi.push_back(0);
@@ -843,6 +855,7 @@ Bytes unembed_file(ByteView data, std::uint32_t file, const std::string& path) {
     std::size_t end = data.size();
     if (off >= 0) {
         const std::size_t at = file_blk + 8 + std::size_t(off);
+        need(data, at, size, "BFSAR file runs past the end of the archive");
         bool last = true;
         for (std::size_t i : infos) {
             if (r.u16(i) != 0x220C || i == infos[file]) continue;
@@ -908,6 +921,10 @@ Bytes replace_group_file(ByteView data, std::uint32_t group_file, std::uint32_t 
     const std::size_t old_padded = align32(t->size), new_padded = align32(bytes.size());
     const std::int64_t grow = std::int64_t(new_padded) - std::int64_t(old_padded);
     const std::size_t cut = g_file + 8 + std::size_t(t->off);
+    if (t->off < 0) throw FormatError("file " + std::to_string(file) + " isn't stored in the group");
+    for (const Item& it : items)
+        if (it.off >= 0) need(data, g_file + 8 + std::size_t(it.off), it.size, "BFSAR group file runs past the end of the archive");
+    need(data, cut, old_padded, "BFSAR group file runs past the end of the archive");
 
     Bytes out(data.begin(), data.begin() + std::ptrdiff_t(cut));
     out.insert(out.end(), bytes.begin(), bytes.end());
@@ -939,6 +956,7 @@ Bytes replace_group_file(ByteView data, std::uint32_t group_file, std::uint32_t 
     for (const Item& it : items) {
         const std::size_t e = it.e;  // the item table sits before the cut
         const std::size_t at = g_file + 8 + std::size_t(c.s32(e + 8));
+        if (it.off < 0) continue;  // not stored in the group
         if (it.file == file) {
             if (c.u32(e + 12) != bytes.size() || !std::equal(bytes.begin(), bytes.end(), out.begin() + std::ptrdiff_t(at)))
                 throw FormatError("internal error: new group file does not read back");
@@ -972,8 +990,9 @@ Bytes stored_file_bytes(ByteView data, std::uint32_t fid) {
         if (!gf.offset || gf.magic != "FGRP") continue;
         const auto gs = sections(r, *gf.offset);
         for (std::size_t e : table(r, gs.at(0x7800) + 8))
-            if (r.u32(e) == fid) {
+            if (r.u32(e) == fid && r.s32(e + 8) >= 0) {
                 const std::size_t at = gs.at(0x7801) + 8 + std::size_t(r.s32(e + 8));
+                need(data, at, r.u32(e + 12), "BFSAR group file runs past the end of the archive");
                 return Bytes(data.begin() + std::ptrdiff_t(at), data.begin() + std::ptrdiff_t(at + r.u32(e + 12)));
             }
     }
@@ -1087,7 +1106,7 @@ Wave read_wave(ByteView data, std::uint32_t wave_archive, std::uint32_t wave) {
         ch.loop_hist1 = std::int16_t(r.u16(ai + 0x28));
         ch.loop_hist2 = std::int16_t(r.u16(ai + 0x2A));
         const std::size_t start = dbody + std::size_t(r.s32(ci + 4)), size = (std::size_t(w.samples) + 13) / 14 * 8;
-        if (start + size > data.size()) throw FormatError("wave " + std::to_string(wave) + " data runs past the archive");
+        if (start > data.size() || size > data.size() - start) throw FormatError("wave " + std::to_string(wave) + " data runs past the archive");
         ch.data.assign(data.begin() + std::ptrdiff_t(start), data.begin() + std::ptrdiff_t(start + size));
         w.adpcm.push_back(std::move(ch));
     }
@@ -1198,6 +1217,9 @@ Bytes share_bank_table(ByteView data, std::uint32_t bank, std::uint32_t wave_arc
     for (std::size_t p : copies) {
         const std::size_t t = table_of(p);
         if (t == src || r.u32(t) != n) continue;   // only copies with the same entry count
+        if (n > 100000) throw FormatError("BFSAR table too large");
+        need(data, src + 4, 8 * std::size_t(n), "bank wave table is truncated");
+        need(data, t + 4, 8 * std::size_t(n), "bank wave table is truncated");
         std::copy(data.begin() + std::ptrdiff_t(src + 4), data.begin() + std::ptrdiff_t(src + 4 + 8 * std::size_t(n)), out.begin() + std::ptrdiff_t(t + 4));
         ++changed;
     }
@@ -1238,6 +1260,7 @@ Bytes put_wave(ByteView data, std::uint32_t wave_archive, std::uint32_t wave, co
         const auto ws = sections(r, fwar);
         const std::size_t e = ws.at(0x6800) + 12 + 12 * std::size_t(i);
         const std::size_t p = ws.at(0x6801) + 8 + std::size_t(r.s32(e + 4));
+        need(r.b, p, r.u32(e + 8), "wave data runs past the end of the archive");
         return Bytes(r.b.begin() + std::ptrdiff_t(p), r.b.begin() + std::ptrdiff_t(p + r.u32(e + 8)));
     };
     for (std::size_t k = 0; k < oc.size(); ++k) {

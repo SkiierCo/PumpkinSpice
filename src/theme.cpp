@@ -143,14 +143,15 @@ std::vector<std::string> ListThemes() {
     // (left behind only by an interrupted first start)
     out.erase(std::remove_if(out.begin(), out.end(),
                              [](const std::string &n) {
-                                 return n.size() > 9 && (n.compare(n.size() - 9, 9, ".building") == 0 ||
-                                                         n.compare(n.size() - 9, 9, ".replaced") == 0);
+                                 return n.rfind("._", 0) == 0 || // the Mac's own files
+                                        (n.size() > 9 && (n.compare(n.size() - 9, 9, ".building") == 0 ||
+                                                          n.compare(n.size() - 9, 9, ".replaced") == 0));
                              }),
               out.end());
     if (DIR *dir = opendir(THEMES_PATH)) {
         while (auto *entry = readdir(dir)) {
             const std::string name = entry->d_name;
-            if (name.size() > 3 && Upper(name.substr(name.size() - 3)) == ".PS" && IsFile(std::string(THEMES_PATH) + "/" + name)) {
+            if (name.size() > 3 && name.rfind("._", 0) != 0 && Upper(name.substr(name.size() - 3)) == ".PS" && IsFile(std::string(THEMES_PATH) + "/" + name)) {
                 const std::string theme = name.substr(0, name.size() - 3);
                 if (std::find(out.begin(), out.end(), theme) == out.end()) {
                     out.push_back(theme);
@@ -332,9 +333,9 @@ bool PrepareTheme(const std::string &theme) {
     // a package (a .ps in the theme folder) becomes the regular theme folder on its first start (package.h); if that
     // fails, what is in the folder is used as it is
     const std::string themePath = std::string(THEMES_PATH) + "/" + theme;
-    const std::string package   = FindPackage(THEMES_PATH, theme);
-    if (!package.empty()) {
-        SDLOG("theme \"%s\" (package %s)", theme.c_str(), package.c_str());
+    const auto packages         = FindPackages(THEMES_PATH, theme);
+    if (!packages.empty()) {
+        SDLOG("theme \"%s\" (%d package(s), newest %s)", theme.c_str(), (int) packages.size(), packages.front().c_str());
         const bool screen = ScreenInit();
         OSTime lastDraw   = 0;
         if (screen) {
@@ -347,8 +348,18 @@ bool PrepareTheme(const std::string &theme) {
                 lastDraw = OSGetTime();
             }
         };
-        std::string why;
-        const bool prepared = !PreparePackage(THEMES_PATH, theme, package, screen ? progress : nullptr, &why).empty();
+        std::string why; // why the newest one failed
+        bool prepared = false;
+        for (const auto &package : packages) {
+            std::string reason;
+            prepared = !PreparePackage(THEMES_PATH, theme, package, screen ? progress : nullptr, &reason).empty();
+            if (prepared) {
+                break;
+            }
+            if (why.empty()) {
+                why = reason;
+            }
+        }
         if (!prepared) {
             const bool fallback = IsDirectory(themePath);
             if (screen) {

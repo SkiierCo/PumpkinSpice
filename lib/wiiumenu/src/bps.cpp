@@ -121,6 +121,9 @@ Bytes apply(ByteView patch, ByteView source) {
     if (meta > footer - r.p) throw FormatError("BPS metadata out of range");
     r.p += std::size_t(meta);
 
+    constexpr std::uint64_t kMaxTarget = 0x40000000;  // far over any Menu file: a bad number, not a file
+    if (target_size > kMaxTarget) throw FormatError("BPS target size is too large");
+
     Bytes out;
     out.reserve(std::size_t(target_size));
     std::int64_t src_rel = 0, tgt_rel = 0;
@@ -138,6 +141,7 @@ Bytes apply(ByteView patch, ByteView source) {
                 break;
             case SourceCopy: {
                 const std::uint64_t d = r.number();
+                if ((d >> 1) > kMaxTarget) throw FormatError("BPS copy offset out of range");
                 src_rel += (d & 1) ? -std::int64_t(d >> 1) : std::int64_t(d >> 1);
                 if (src_rel < 0 || std::uint64_t(src_rel) + len > source.size()) throw FormatError("BPS source copy out of range");
                 out.insert(out.end(), source.begin() + src_rel, source.begin() + src_rel + std::int64_t(len));
@@ -146,6 +150,7 @@ Bytes apply(ByteView patch, ByteView source) {
             }
             case TargetCopy: {
                 const std::uint64_t d = r.number();
+                if ((d >> 1) > kMaxTarget) throw FormatError("BPS copy offset out of range");
                 tgt_rel += (d & 1) ? -std::int64_t(d >> 1) : std::int64_t(d >> 1);
                 if (tgt_rel < 0 || std::uint64_t(tgt_rel) >= out.size()) throw FormatError("BPS target copy out of range");
                 for (std::uint64_t i = 0; i < len; ++i) out.push_back(out[std::size_t(tgt_rel++)]);  // may overlap

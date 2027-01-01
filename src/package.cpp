@@ -2,7 +2,9 @@
 #include "utils/bigalloc.h"
 #include "utils/logger.h"
 #include "utils/sdlog.h"
+#include "wiiumenu/bps.hpp"
 #include "wiiumenu/ps.hpp"
+#include <algorithm>
 #include <cctype>
 #include <coreinit/time.h>
 #include <coreinit/title.h>
@@ -32,8 +34,15 @@ namespace {
         return stat(path.c_str(), &st) == 0 && S_ISDIR(st.st_mode);
     }
 
+    // a macOS "._name" file: the Mac's own data about a file copied to the SD card, never the file itself
+    bool IsMacFile(const std::string &name) {
+        return name.rfind("._", 0) == 0;
+    }
 
     bool ReadRange(FILE *f, uint64_t offset, uint64_t size, Bytes &out) {
+        if (offset > 0x7FFFFFFF || size > 0x7FFFFFFF) { // more than a long or a size_t holds here
+            return false;
+        }
         out.resize(size);
         return fseek(f, long(offset), SEEK_SET) == 0 && (size == 0 || fread(out.data(), 1, size, f) == size);
     }
@@ -67,8 +76,9 @@ namespace {
         return (fclose(f) == 0) && ok;
     }
 
-    // copies part of the package to a file in pieces (added files can be large, e.g. music)
-    bool CopyRange(FILE *in, uint64_t offset, uint64_t size, const std::string &root, const std::string &path) {
+    // copies part of a file (the package) to another one in pieces (added files can be large, e.g. music); *crc: the CRC32
+    // of what was read
+    bool CopyRange(FILE *in, uint64_t offset, uint64_t size, const std::string &root, const std::string &path, uint32_t *crc = nullptr) {
         MakeParents(root, path);
         FILE *out = fopen(path.c_str(), "wb");
         if (!out) {
@@ -79,9 +89,98 @@ namespace {
         while (ok && size > 0) {
             const size_t n = size < sizeof(buf) ? size_t(size) : sizeof(buf);
             ok             = fread(buf, 1, n, in) == n && fwrite(buf, 1, n, out) == n;
+            if (crc) {
+                *crc = wiiumenu::bps::crc32(wiiumenu::ByteView(buf, n), *crc);
+            }
             size -= n;
         }
         return (fclose(out) == 0) && ok;
+    }
+
+    bool EndsWith(const std::string &name, const std::string &end) { // `end` in lower case
+        if (name.size() <= end.size()) {
+            return false;
+        }
+        for (size_t i = 0; i < end.size(); i++) {
+            if (tolower(static_cast<unsigned char>(name[name.size() - end.size() + i])) != end[i]) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    std::string Lower(std::string s) {
+        for (auto &c : s) {
+            c = char(tolower(static_cast<unsigned char>(c)));
+        }
+        return s;
+    }
+
+    // whether package `a` is newer than `b`: by the files' dates, then by name (an update usually sorts after the old one)
+    bool NewerPackage(const std::string &a, const std::string &b) {
+        struct stat sa {
+        }, sb{};
+        const long long ta = stat(a.c_str(), &sa) == 0 ? (long long) sa.st_mtime : 0;
+        const long long tb = stat(b.c_str(), &sb) == 0 ? (long long) sb.st_mtime : 0;
+        return ta != tb ? ta > tb : a > b;
+    }
+
+    // Copies what the user put in a theme folder and the package doesn't make into the rebuilt one, because the old
+    // folder is deleted: music-volume.txt, other packages, and BPS patches not applied yet (loose or under content/).
+    // A package older than the one being installed is kept as <name>.ps.old, so it doesn't replace the theme at the next
+    // start. from, to: the folder and its place in the rebuilt one; top: it's the theme folder itself. Names are compared
+    // without case, as the SD card does. False if something couldn't be read or copied.
+    bool CarryOver(const std::string &from, const std::string &to, bool top, const std::string &temp, const std::string &packagePath) {
+        DIR *d = opendir(from.c_str());
+        if (!d) {
+            return false; // it's there (the callers checked), so its files would be lost
+        }
+        std::vector<std::string> names;
+        while (auto *e = readdir(d)) {
+            names.emplace_back(e->d_name);
+        }
+        closedir(d);
+        for (const auto &name : names) {
+            const std::string path = from + "/" + name, lower = Lower(name);
+            std::string target = to + "/" + name;
+            if (name == "." || name == ".." || IsMacFile(name) || path == packagePath) {
+                continue;
+            }
+            if (IsDir(path)) {
+                if (top && lower != "content") {
+                    continue;
+                }
+                if (!CarryOver(path, top ? to + "/content" : target, false, temp, packagePath)) {
+                    return false;
+                }
+                continue;
+            }
+            const bool package = top && EndsWith(name, ".ps"), old = EndsWith(name, ".old");
+            if (!package && !old && !EndsWith(name, ".bps") && !(top && lower == "music-volume.txt")) {
+                continue;
+            }
+            if (package && NewerPackage(packagePath, path)) {
+                target += ".old";
+            }
+            while (Exists(target) && (package || old)) { // never one kept file over another
+                target += ".old";
+            }
+            if (Exists(target)) {
+                continue; // the package makes this file itself
+            }
+            FILE *in = fopen(path.c_str(), "rb");
+            if (!in) {
+                return false;
+            }
+            const long size = fseek(in, 0, SEEK_END) == 0 ? ftell(in) : -1;
+            const bool ok   = size >= 0 && CopyRange(in, 0, uint64_t(size), temp, target);
+            fclose(in);
+            if (!ok) {
+                return false;
+            }
+            SDLOG("  %s: kept", path.c_str());
+        }
+        return true;
     }
 
     // removes a folder PumpkinSpice made itself (<name>.building)
@@ -152,32 +251,33 @@ void RecoverInterruptedPackages(const std::string &themesDir) {
     // the new folder was put in place but the old one not yet deleted: delete it now
     for (const auto &name : replaced) {
         const std::string folder = themesDir + "/" + name;
-        if (IsDir(folder) && !Exists(folder + ".building")) {
+        if (!Exists(folder)) { // moved aside, and neither the new folder nor the old one could be put in place
+            if (rename((folder + ".replaced").c_str(), folder.c_str()) == 0) {
+                SDLOG("package \"%s\": the theme folder that was moved aside is restored", name.c_str());
+            }
+        } else if (IsDir(folder) && !Exists(folder + ".building")) {
             RemoveTree(folder + ".replaced");
             SDLOG("package \"%s\": the old theme left by an interrupted update is deleted", name.c_str());
         }
     }
 }
 
-std::string FindPackage(const std::string &themesDir, const std::string &name) {
+std::vector<std::string> FindPackages(const std::string &themesDir, const std::string &name) {
     const std::string folder = themesDir + "/" + name;
-    std::string found;
-    if (DIR *d = opendir(folder.c_str())) { // the package inside the theme folder
+    std::vector<std::string> found;
+    if (DIR *d = opendir(folder.c_str())) { // the packages inside the theme folder
         while (auto *e = readdir(d)) {
-            std::string n = e->d_name;
-            for (auto &c : n) {
-                c = char(tolower(static_cast<unsigned char>(c)));
-            }
-            const std::string p = folder + "/" + e->d_name;
-            if (n.size() > 3 && n.compare(n.size() - 3, 3, ".ps") == 0 && !IsDir(p) && (found.empty() || p < found)) {
-                found = p;
+            const std::string n = e->d_name, p = folder + "/" + n;
+            if (!IsMacFile(n) && EndsWith(n, ".ps") && !IsDir(p)) {
+                found.push_back(p);
             }
         }
         closedir(d);
     }
     if (found.empty() && Exists(folder + ".ps") && !IsDir(folder + ".ps")) { // or next to it
-        found = folder + ".ps";
+        found.push_back(folder + ".ps");
     }
+    std::sort(found.begin(), found.end(), NewerPackage);
     return found;
 }
 
@@ -203,12 +303,14 @@ std::string PreparePackage(const std::string &themesDir, const std::string &name
     SDLOG("package: largest free block in the Wii U Menu's heap %u KB", unsigned(AppHeapLargestFree() / 1024));
     TakeLastFailedAllocation();
     try {
+        const long packageSize = fseek(pf, 0, SEEK_END) == 0 ? ftell(pf) : -1;
         Bytes head;
         if (!ReadRange(pf, 0, wiiumenu::ps::kHeaderSize, head)) {
             throw FormatError("cannot read the header");
         }
         const uint32_t manifestSize = wiiumenu::ps::manifest_size(head);
-        if (!ReadRange(pf, 0, wiiumenu::ps::kHeaderSize + uint64_t(manifestSize), head)) {
+        if (packageSize < 0 || wiiumenu::ps::kHeaderSize + uint64_t(manifestSize) > uint64_t(packageSize) ||
+            !ReadRange(pf, 0, wiiumenu::ps::kHeaderSize + uint64_t(manifestSize), head)) {
             throw FormatError("cannot read the manifest");
         }
         const wiiumenu::ps::Manifest m = wiiumenu::ps::read_manifest(head);
@@ -224,7 +326,7 @@ std::string PreparePackage(const std::string &themesDir, const std::string &name
         mkdir(temp.c_str(), 0777);
         const wiiumenu::ps::BlobReader reader = [&](uint64_t offset, uint64_t size) {
             Bytes b;
-            if (!ReadRange(pf, m.data_start + offset, size, b)) {
+            if (m.data_start + offset + size > uint64_t(packageSize) || !ReadRange(pf, m.data_start + offset, size, b)) {
                 throw FormatError("cannot read the package");
             }
             return b;
@@ -254,7 +356,9 @@ std::string PreparePackage(const std::string &themesDir, const std::string &name
             try {
                 if (node.at("op").string() == "add") { // the theme's own file: copied in pieces
                     const auto [off, size] = wiiumenu::ps::blob_range(node);
-                    if (CopyRange(pf, m.data_start + off, size, temp, target)) {
+                    uint32_t crc           = 0;
+                    if (CopyRange(pf, m.data_start + off, size, temp, target, &crc)) {
+                        wiiumenu::ps::check_added(node, crc);
                         written++;
                         done.insert(rel);
                     } else {
@@ -266,7 +370,11 @@ std::string PreparePackage(const std::string &themesDir, const std::string &name
                 }
                 const std::string stockPath = wiiumenu::ps::console_path(rel);
                 Bytes stock;
-                const bool haveStock = !stockPath.empty() && ReadAll("fs:" + stockPath, stock);
+                const bool haveStock = !stockPath.empty() && Exists("fs:" + stockPath);
+                // a stock file that's there but can't be read is an error, not a file this console doesn't have
+                if (haveStock && !ReadAll("fs:" + stockPath, stock)) {
+                    throw FormatError("the console's own file couldn't be read");
+                }
                 std::string why;
                 const std::optional<Bytes> out = wiiumenu::ps::rebuild(node, reader, haveStock ? &stock : nullptr, &why);
                 if (!out) {
@@ -297,10 +405,23 @@ std::string PreparePackage(const std::string &themesDir, const std::string &name
         }
         if (const wiiumenu::json::Value *code = m.doc.find("code")) {
             const std::string &c = code->string();
-            WriteAll(temp, temp + "/code.txt", reinterpret_cast<const uint8_t *>(c.data()), c.size());
+            if (!WriteAll(temp, temp + "/code.txt", reinterpret_cast<const uint8_t *>(c.data()), c.size())) {
+                SDLOG("  code.txt: could not be written");
+                reason("code.txt could not be written to the SD card");
+                failed++;
+            }
         }
         SDLOG("package \"%s\": %d files rebuilt, %d for other regions, %d skipped (no matching stock file), %d failed, %u ms",
               name.c_str(), written, otherRegion, skipped, failed, (unsigned) OSTicksToMilliseconds(OSGetTick() - t0));
+        // installing it would replace the theme with nothing (a package with only a code.txt has no files to match)
+        if (failed == 0 && written == 0 && !(m.doc.find("code") && m.doc.at("files").array().empty())) {
+            throw FormatError("none of its files match this console's Wii U Menu files");
+        }
+        if (failed == 0 && IsDir(folder) && !CarryOver(folder, temp, true, temp, packagePath)) {
+            SDLOG("package \"%s\": the theme folder's own files could not be copied", name.c_str());
+            reason("the theme folder's own files could not be copied on the SD card");
+            failed++;
+        }
         ok = failed == 0;
     } catch (const std::bad_alloc &) {
         SDLOG("package %s: not enough memory", packagePath.c_str());

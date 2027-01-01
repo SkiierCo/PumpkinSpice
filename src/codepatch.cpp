@@ -2,6 +2,7 @@
 #include "menu_scan.h"
 #include "utils/logger.h"
 #include "utils/sdlog.h"
+#include <cmath>
 #include <coreinit/cache.h>
 #include <coreinit/dynload.h>
 #include <coreinit/memorymap.h>
@@ -11,6 +12,7 @@
 #include <cstddef>
 #include <cstdio>
 #include <cstring>
+#include <initializer_list>
 #include <kernel/kernel.h>
 #include <sstream>
 #include <string>
@@ -55,33 +57,54 @@ namespace {
         if (!f) {
             return false;
         }
-        char line[256];
-        while (fgets(line, sizeof(line), f)) {
-            if (char *hash = strchr(line, '#')) {
-                *hash = '\0';
+        std::string text;
+        char buf[256];
+        for (size_t n; (n = fread(buf, 1, sizeof(buf), f)) > 0;) {
+            text.append(buf, n);
+        }
+        fclose(f);
+        if (text.rfind("\xEF\xBB\xBF", 0) == 0) { // the UTF-8 mark some editors write
+            text.erase(0, 3);
+        }
+        // the numbers after a key: all there, and none of them far outside what a plaza can use
+        auto numbers = [](std::istringstream &in, std::initializer_list<float *> out) {
+            for (float *v : out) {
+                if (!(in >> *v) || !std::isfinite(*v) || std::fabs(*v) > 10000.0f) {
+                    return false;
+                }
             }
+            return true;
+        };
+        std::istringstream lines(text);
+        std::string line;
+        while (std::getline(lines, line)) {
+            line = line.substr(0, line.find('#'));
             std::istringstream in(line);
             std::string key;
             if (!(in >> key)) {
                 continue;
             }
+            bool ok = true;
             if (key == "page1_hide_right_arrow") {
                 o.page1 = true;
             } else if (key == "folder_footer_color") {
                 o.folder = true;
             } else if (key == "plaza_offset") {
-                o.plazaOffset = static_cast<bool>(in >> o.x >> o.z);
+                ok = o.plazaOffset = numbers(in, {&o.x, &o.z});
             } else if (key == "plaza_ring_radius") {
-                o.ringRadius = static_cast<bool>(in >> o.ringX >> o.ringZ);
+                ok = o.ringRadius = numbers(in, {&o.ringX, &o.ringZ});
             } else if (key == "plaza_crowd_radius") {
-                o.crowdRadius = static_cast<bool>(in >> o.crowdOuter >> o.crowdOuter2 >> o.crowdInner);
+                ok = o.crowdRadius = numbers(in, {&o.crowdOuter, &o.crowdOuter2, &o.crowdInner});
             } else if (key == "shrink_long_titles") {
                 o.shrinkTitle = true;
             } else {
                 DEBUG_FUNCTION_LINE_WARN("code.txt: unknown line \"%s\"", key.c_str());
             }
+            if (!ok) {
+                SDLOG("code.txt: %s left out, its numbers are missing or out of range", key.c_str());
+                DEBUG_FUNCTION_LINE_WARN("code.txt: bad numbers for \"%s\"", key.c_str());
+            }
         }
-        fclose(f);
         return true;
     }
 
@@ -153,19 +176,24 @@ namespace {
         struct Site {
             uint32_t addr, original;
             bool patched;
-        } sites[] = {{getNumber + 6 * 4, 0x41820038, false}, {getInfo + 22 * 4, 0x41820100, false}};
+        } sites[]  = {{getNumber + 6 * 4, 0x41820038, false}, {getInfo + 22 * 4, 0x41820100, false}};
+        bool ready = true;
         for (auto &s : sites) {
             const uint32_t now = Read(s.addr);
             SDLOG("  dynload check at %08X: %08X", s.addr, now);
             if (now == s.original) {
-                s.patched = WriteWord(s.addr, 0x60000000);
+                s.patched = true; // put back below even if the write didn't read back
+                ready     = WriteWord(s.addr, 0x60000000);
                 ICInvalidateRange(reinterpret_cast<void *>(s.addr), 4);
             } else if (now != 0x60000000) {
+                ready = false;
+            }
+            if (!ready) {
                 SDLOG("  unexpected instruction: RPL info not available");
-                return p;
+                break;
             }
         }
-        const int count = OSDynLoad_GetNumberOfRPLs();
+        const int count = ready ? OSDynLoad_GetNumberOfRPLs() : 0;
         SDLOG("  %d RPLs loaded", count);
         if (count > 0) {
             std::vector<OSDynLoad_NotifyData> rpls(count);
@@ -337,22 +365,50 @@ namespace {
         return back == value;
     }
 
-    // Replaces the 4-word block at addr with lis r12,cave@h / ori r12,r12,cave@l / mtlr r12 / blrl.
-    bool Detour(uint32_t addr, void (*cave)()) {
-        const uint32_t target   = reinterpret_cast<uint32_t>(cave);
-        const uint32_t words[4] = {0x3D800000 | (target >> 16), 0x618C0000 | (target & 0xFFFF), 0x7D8803A6, 0x4E800021};
-        // the call words go last, so the block never jumps into a half-written detour
-        if (sCodeRangeCount < static_cast<int>(sizeof(sCodeRanges) / sizeof(sCodeRanges[0]))) {
-            sCodeRanges[sCodeRangeCount++] = {addr, 16};
-        }
-        for (int i = 3; i >= 0; i--) {
-            if (!WriteWord(addr + 4 * i, words[i])) {
-                DEBUG_FUNCTION_LINE_ERR("Failed to write the detour at %08X", addr + 4 * i);
+    // The writes of one code.txt patch. If one of them fails, everything the patch already wrote is put back (last write
+    // first), so the Menu never runs with half a patch.
+    class Patch {
+    public:
+        bool Word(uint32_t addr, uint32_t value) {
+            if (!ok) {
                 return false;
             }
+            undo.push_back({addr, Read(addr)});
+            ok = WriteWord(addr, value);
+            if (!ok) {
+                DEBUG_FUNCTION_LINE_ERR("Failed to write %08X", addr);
+                SDLOG("  a write failed: putting %d word(s) back", (int) undo.size());
+                for (size_t i = undo.size(); i-- > 0;) {
+                    WriteWord(undo[i].addr, undo[i].was);
+                }
+                undo.clear();
+            }
+            return ok;
         }
-        return true;
-    }
+
+        // Replaces the 4-word block at addr with lis r12,cave@h / ori r12,r12,cave@l / mtlr r12 / blrl.
+        bool Detour(uint32_t addr, void (*cave)()) {
+            const uint32_t target   = reinterpret_cast<uint32_t>(cave);
+            const uint32_t words[4] = {0x3D800000 | (target >> 16), 0x618C0000 | (target & 0xFFFF), 0x7D8803A6, 0x4E800021};
+            if (ok && sCodeRangeCount < static_cast<int>(sizeof(sCodeRanges) / sizeof(sCodeRanges[0]))) {
+                sCodeRanges[sCodeRangeCount++] = {addr, 16}; // invalidated for the words put back too
+            }
+            // the call goes last, so the block never jumps into a half-written detour
+            for (int i = 0; i < 4; i++) {
+                if (!Word(addr + 4 * i, words[i])) {
+                    return false;
+                }
+            }
+            return true;
+        }
+
+    private:
+        struct Old {
+            uint32_t addr, was;
+        };
+        std::vector<Old> undo;
+        bool ok = true;
+    };
 
     // true if the Menu has what the patch needs; else logs what is missing
     bool Ready(const MenuSites &s, MenuFeature f) {
@@ -434,25 +490,29 @@ void ApplyCodePatches(const std::string &themePath) {
 
     // each patch is applied only if the Menu has all of its code; the others still apply
     if (o.plazaOffset && Ready(s, MF_PLAZA_OFFSET)) {
-        Report("plaza_offset", Detour(s.site[MP_PLAZA1], cave_plaza1) && Detour(s.site[MP_PLAZA2], cave_plaza2) &&
-                                       Detour(s.site[MP_CENTRE], cave_centre));
+        Patch p;
+        Report("plaza_offset", p.Detour(s.site[MP_PLAZA1], cave_plaza1) && p.Detour(s.site[MP_PLAZA2], cave_plaza2) &&
+                                       p.Detour(s.site[MP_CENTRE], cave_centre));
     }
     if (o.page1 && Ready(s, MF_PAGE1)) {
-        Report("page1_hide_right_arrow", Detour(s.site[MP_PAGE1], cave_page1));
+        Report("page1_hide_right_arrow", Patch().Detour(s.site[MP_PAGE1], cave_page1));
     }
     if (o.folder && Ready(s, MF_FOLDER)) {
-        Report("folder_footer_color", Detour(s.site[MP_FOLDER], cave_folder));
+        Report("folder_footer_color", Patch().Detour(s.site[MP_FOLDER], cave_folder));
     }
     if (o.shrinkTitle && Ready(s, MF_SHRINK_TITLES)) {
-        Report("shrink_long_titles", Detour(s.site[MP_TITLE_MIN], cave_title_min) && Detour(s.site[MP_TITLE_FIT], cave_title_fit));
+        Patch p;
+        Report("shrink_long_titles", p.Detour(s.site[MP_TITLE_MIN], cave_title_min) && p.Detour(s.site[MP_TITLE_FIT], cave_title_fit));
     }
     if (o.ringRadius && Ready(s, MF_RING_RADIUS)) {
-        Report("plaza_ring_radius", WriteWord(s.data[MD_RING_RX], FloatBits(o.ringX)) && WriteWord(s.data[MD_RING_RZ], FloatBits(o.ringZ)));
+        Patch p;
+        Report("plaza_ring_radius", p.Word(s.data[MD_RING_RX], FloatBits(o.ringX)) && p.Word(s.data[MD_RING_RZ], FloatBits(o.ringZ)));
     }
     if (o.crowdRadius && Ready(s, MF_CROWD_RADIUS)) {
-        Report("plaza_crowd_radius", WriteWord(s.data[MD_CROWD_OUTER], FloatBits(o.crowdOuter)) &&
-                                             WriteWord(s.data[MD_CROWD_OUTER2], FloatBits(o.crowdOuter2)) &&
-                                             WriteWord(s.data[MD_CROWD_INNER], FloatBits(o.crowdInner)));
+        Patch p;
+        Report("plaza_crowd_radius", p.Word(s.data[MD_CROWD_OUTER], FloatBits(o.crowdOuter)) &&
+                                             p.Word(s.data[MD_CROWD_OUTER2], FloatBits(o.crowdOuter2)) &&
+                                             p.Word(s.data[MD_CROWD_INNER], FloatBits(o.crowdInner)));
     }
     if (sCodeRangeCount > 0) {
         InvalidateCodeOnAllCores();

@@ -50,7 +50,8 @@ namespace {
         if (!f) {
             return false;
         }
-        const bool ok = (data.empty() || fwrite(data.data(), 1, data.size(), f) == data.size()) && fclose(f) == 0;
+        const bool written = data.empty() || fwrite(data.data(), 1, data.size(), f) == data.size();
+        const bool ok      = (fclose(f) == 0) && written; // closed either way
         if (!ok) {
             unlink(part.c_str());
             return false;
@@ -74,7 +75,7 @@ namespace {
         std::vector<std::string> names;
         while (auto *e = readdir(d)) {
             const std::string n = e->d_name;
-            if (n != "." && n != "..") {
+            if (n != "." && n != ".." && n.rfind("._", 0) != 0) { // not the Mac's "._name" files
                 names.push_back(n);
             }
         }
@@ -99,6 +100,7 @@ namespace {
                 {"men2.bps", "content/Common/Package/Men2.pack"},
                 {"cafe_barista_men.bps", "content/Common/Sound/Men/cafe_barista_men.bfsar"},
         };
+        std::vector<std::string> unused;
         if (DIR *d = opendir(themePath.c_str())) {
             while (auto *e = readdir(d)) {
                 const std::string n = e->d_name;
@@ -106,15 +108,19 @@ namespace {
                     if (Lower(n) != file || IsDir(themePath + "/" + n)) {
                         continue;
                     }
-                    // the same file from a content/ patch too: that one wins, this one stays and is logged
+                    // the same file from a content/ patch too: that one wins, this one is set aside
                     if (std::any_of(out.begin(), out.end(), [&](const Patch &p) { return p.rel == rel; })) {
-                        SDLOG("bps: %s skipped, content/ has a patch for %s too", n.c_str(), rel);
+                        SDLOG("bps: %s set aside as .old, content/ has a patch for %s too", n.c_str(), rel);
+                        unused.push_back(themePath + "/" + n);
                         continue;
                     }
                     out.push_back({themePath + "/" + n, rel, n});
                 }
             }
             closedir(d);
+        }
+        for (const auto &path : unused) { // or it would be applied over the other one's file at the next start
+            rename(path.c_str(), (path + ".old").c_str());
         }
         return out;
     }

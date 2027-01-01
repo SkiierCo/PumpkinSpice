@@ -24,6 +24,25 @@ constexpr ExtRule kExtAlignment[] = {
     {".gsh", 0x100},    {".gtx", 0x2000},   {".ffsd", 0x100},    {".sharcfb", 0x100},
 };
 
+// An entry stored without a name is called "_unnamed/<hash>" here: its hash is the only thing that identifies it, so it
+// is written back with that hash and no name.
+bool unnamed_hash(std::string_view name, std::uint32_t& h) {
+    constexpr std::string_view prefix = "_unnamed/";
+    if (name.size() != prefix.size() + 8 || name.substr(0, prefix.size()) != prefix) return false;
+    h = 0;
+    for (char c : name.substr(prefix.size())) {
+        if (c >= '0' && c <= '9') h = h << 4 | std::uint32_t(c - '0');
+        else if (c >= 'a' && c <= 'f') h = h << 4 | std::uint32_t(c - 'a' + 10);
+        else return false;
+    }
+    return true;
+}
+
+std::uint32_t entry_hash(std::string_view name, std::uint32_t mult) {
+    std::uint32_t h = 0;
+    return unnamed_hash(name, h) ? h : hash(name, mult);
+}
+
 }  // namespace
 
 std::uint32_t hash(std::string_view name, std::uint32_t mult) {
@@ -87,11 +106,13 @@ ArchiveView ArchiveView::parse_index(ByteView raw, std::size_t archive_size, boo
     s.version = read_u16(raw, 16, be);
 
     std::size_t o = hlen;
+    need(raw, o, 12, "SARC header is truncated");
     if (!has_magic(raw.subspan(o), "SFAT")) throw FormatError("missing SFAT");
     const std::uint16_t count = read_u16(raw, o + 6, be);
     s.hash_mult = read_u32(raw, o + 8, be);
     const std::size_t ents = o + 12;
     o = ents + std::size_t(count) * 16;
+    need(raw, o, 8, "SARC file table is truncated");
     if (!has_magic(raw.subspan(o), "SFNT")) throw FormatError("missing SFNT");
     const std::size_t names_base = o + 8;
 
@@ -100,10 +121,11 @@ ArchiveView ArchiveView::parse_index(ByteView raw, std::size_t archive_size, boo
         const std::size_t e = ents + i * 16;
         const std::uint32_t h = read_u32(raw, e, be), attr = read_u32(raw, e + 4, be);
         const std::uint32_t start = read_u32(raw, e + 8, be), end = read_u32(raw, e + 12, be);
-        if (std::size_t(doff) + end > archive_size || start > end) throw FormatError("file entry out of range");
+        if (doff > archive_size || end > archive_size - doff || start > end) throw FormatError("file entry out of range");
         FileView f;
         if (attr & 0x01000000) {
             const std::size_t no = names_base + std::size_t(attr & 0xFFFF) * 4;
+            need(raw, no, 1, "SARC file name out of range");
             std::size_t z = no;
             while (z < raw.size() && raw[z] != 0) ++z;
             f.name.assign(reinterpret_cast<const char*>(raw.data() + no), z - no);
@@ -151,16 +173,21 @@ Layout layout(const ArchiveView& archive) {
     std::vector<const FileView*> sorted;
     for (const auto& f : archive.files) sorted.push_back(&f);
     std::stable_sort(sorted.begin(), sorted.end(), [&](const FileView* a, const FileView* b) {
-        return hash(a->name, hash_mult) < hash(b->name, hash_mult);
+        return entry_hash(a->name, hash_mult) < entry_hash(b->name, hash_mult);
     });
 
     Bytes names;
     std::vector<std::uint32_t> name_off, aligns;
     for (const FileView* f : sorted) {
-        name_off.push_back(std::uint32_t(names.size() / 4));
-        names.insert(names.end(), f->name.begin(), f->name.end());
-        names.push_back(0);
-        while (names.size() % 4) names.push_back(0);
+        std::uint32_t h = 0;
+        if (unnamed_hash(f->name, h)) {
+            name_off.push_back(0);  // no name: the entry's attributes stay 0
+        } else {
+            name_off.push_back(0x01000000 | std::uint32_t(names.size() / 4));
+            names.insert(names.end(), f->name.begin(), f->name.end());
+            names.push_back(0);
+            while (names.size() % 4) names.push_back(0);
+        }
         aligns.push_back(f->alignment ? f->alignment : default_alignment(f->name, f->data));
     }
 
@@ -177,8 +204,8 @@ Layout layout(const ArchiveView& archive) {
         const FileView& f = *sorted[i];
         body = start + (f.indexed ? f.size : f.data.size());
         l.pieces.push_back({zeros, f.data, f.indexed, f.offset, f.size});
-        put_u32(sfat, hash(sorted[i]->name, hash_mult), be);
-        put_u32(sfat, 0x01000000 | name_off[i], be);
+        put_u32(sfat, entry_hash(sorted[i]->name, hash_mult), be);
+        put_u32(sfat, name_off[i], be);
         put_u32(sfat, start, be);
         put_u32(sfat, std::uint32_t(body), be);
     }

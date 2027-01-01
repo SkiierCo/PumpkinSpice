@@ -28,14 +28,23 @@ struct Manifest {
 
 // manifest size from the 12-byte header (throws if it is not a .ps of a known version)
 std::uint32_t manifest_size(ByteView header);
-// header + manifest bytes -> manifest
+// header + manifest bytes -> manifest (throws if a file's path isn't a safe_path)
 Manifest read_manifest(ByteView head);
+
+// True for a path a package may write: under content/ or titles/, with no "..", empty part, backslash or drive letter, so
+// it always stays inside the theme's folder.
+bool safe_path(const std::string& node_path);
 
 // returns `size` bytes of the data area starting at `offset` (relative to the data area)
 using BlobReader = std::function<Bytes(std::uint64_t offset, std::uint64_t size)>;
 
 // The node's blob ("data": [offset, size]) as offset/size.
 std::pair<std::uint64_t, std::uint64_t> blob_range(const json::Value& node);
+
+// Throws if an "add" node's blob isn't what was packed: `crc` is the CRC32 of the blob as it was read. Packages made before
+// 2026-12-31 have no "crc", and nothing is checked for those. rebuild checks it itself; this is for a caller that
+// copies the blob in pieces.
+void check_added(const json::Value& node, std::uint32_t crc);
 
 // The region a top-level path belongs to: "EUR", "USA" or "JPN" for a path through a language folder (EuEnglish,
 // UsFrench, JpJapanese, ...: the Menu's content and the EULA's 0005001B 10050000/content/00/<language>) and for the app

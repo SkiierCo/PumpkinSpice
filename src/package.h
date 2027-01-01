@@ -1,6 +1,7 @@
 #pragma once
 #include <functional>
 #include <string>
+#include <vector>
 
 // Theme packages (docs/PS-FORMAT.md): the theme's own work only. A package sits in its theme folder,
 // <themes>/<name>/<anything>.ps (or next to it as <themes>/<name>.ps).
@@ -9,8 +10,9 @@
 // moved folder (with its package) back, so the package is rebuilt again. Call before listing themes.
 void RecoverInterruptedPackages(const std::string &themesDir);
 
-// The package of a theme, or "" if it has none.
-std::string FindPackage(const std::string &themesDir, const std::string &name);
+// The packages of a theme, newest first (none: empty). The newest one that works is the one to install; the others stay in
+// the folder, the older ones as <name>.ps.old so they aren't installed over it later.
+std::vector<std::string> FindPackages(const std::string &themesDir, const std::string &name);
 
 // The first start with a package rebuilds the finished files for this console's region from its own Menu files and
 // makes them the regular theme folder <themes>/<name>: built in <name>.building; the folder that was there (the

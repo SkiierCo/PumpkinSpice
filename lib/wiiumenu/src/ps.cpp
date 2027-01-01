@@ -13,11 +13,13 @@
 namespace wiiumenu::ps {
 namespace {
 
-std::string crc_hex(ByteView data) {
+std::string crc_text(std::uint32_t crc) {
     char buf[16];
-    std::snprintf(buf, sizeof buf, "%08x", unsigned(bps::crc32(data)));
+    std::snprintf(buf, sizeof buf, "%08x", unsigned(crc));
     return buf;
 }
+
+std::string crc_hex(ByteView data) { return crc_text(bps::crc32(data)); }
 
 bool equal_bytes(ByteView a, ByteView b) {
     return a.size() == b.size() && std::equal(a.begin(), a.end(), b.begin());
@@ -45,14 +47,20 @@ json::Value blob_ref(std::uint64_t offset, std::uint64_t size) {
 
 Bytes read_blob(const json::Value& node, const BlobReader& blob) {
     const auto [off, size] = blob_range(node);
-    return blob(off, size);
+    Bytes b = blob(off, size);
+    check_added(node, bps::crc32(b));
+    return b;
+}
+
+bool crc_matches(const json::Value& node, ByteView stock) {
+    const json::Value* c = node.find("stock_crc");
+    return !c || c->string() == crc_hex(stock);
 }
 
 void check_crc(const json::Value& node, ByteView stock, const std::string& name) {
-    if (const json::Value* c = node.find("stock_crc"))
-        if (c->string() != crc_hex(stock))
-            throw FormatError(name + ": the stock file is not the one this package was made from (CRC " + crc_hex(stock) +
-                              ", expected " + c->string() + ")");
+    if (!crc_matches(node, stock))
+        throw FormatError(name + ": the stock file is not the one this package was made from (CRC " + crc_hex(stock) +
+                          ", expected " + node.at("stock_crc").string() + ")");
 }
 
 // Applies an archive node's children to `data` (SARC or Yaz0 SARC), with tree::build's rules.
@@ -207,6 +215,7 @@ struct Builder {
         n.set("path", path);
         n.set("op", op);
         n.set("data", blob_ref(data.size(), bytes.size()));
+        if (n.at("op").string() == "add") n.set("crc", crc_hex(bytes));  // (a BPS patch has its own checksums)
         data.insert(data.end(), bytes.begin(), bytes.end());
         return n;
     }
@@ -251,7 +260,7 @@ struct Builder {
 
     BlobReader reader() {
         return [this](std::uint64_t off, std::uint64_t size) {
-            if (off + size > data.size()) throw FormatError("blob out of range");
+            if (off > data.size() || size > data.size() - off) throw FormatError("blob out of range");
             return Bytes(data.begin() + std::ptrdiff_t(off), data.begin() + std::ptrdiff_t(off + size));
         };
     }
@@ -268,17 +277,44 @@ std::uint32_t manifest_size(ByteView header) {
 
 Manifest read_manifest(ByteView head) {
     const std::uint32_t size = manifest_size(head);
-    if (head.size() < kHeaderSize + size) throw FormatError("theme package manifest is truncated");
+    if (size > head.size() - kHeaderSize) throw FormatError("theme package manifest is truncated");
     Manifest m;
     m.doc = json::parse(std::string_view(reinterpret_cast<const char*>(head.data() + kHeaderSize), size));
-    m.data_start = kHeaderSize + size;
+    m.data_start = std::uint64_t(kHeaderSize) + size;
+    for (const json::Value& node : m.doc.at("files").array()) {
+        const std::string& path = node.at("path").string();
+        if (!safe_path(path)) throw FormatError("\"" + path + "\" is not a path a theme package can have");
+    }
     return m;
+}
+
+bool safe_path(const std::string& p) {
+    if (p.rfind("content/", 0) != 0 && p.rfind("titles/", 0) != 0) return false;
+    for (unsigned char c : p)
+        if (c < 0x20 || c == '\\' || c == ':') return false;
+    for (std::size_t s = 0; s <= p.size();) {
+        std::size_t e = p.find('/', s);
+        if (e == std::string::npos) e = p.size();
+        const std::string seg = p.substr(s, e - s);
+        if (seg.empty() || seg == "." || seg == "..") return false;
+        s = e + 1;
+    }
+    return true;
 }
 
 std::pair<std::uint64_t, std::uint64_t> blob_range(const json::Value& node) {
     const json::Array& r = node.at("data").array();
     if (r.size() != 2) throw FormatError("bad data reference");
-    return {std::uint64_t(r[0].as_int()), std::uint64_t(r[1].as_int())};
+    // a package stays far under 2 GB, and so an offset and a size always fit a 32-bit long (fseek on the console)
+    constexpr long long kMax = 0x7FFFFFFF;
+    const long long off = r[0].as_int(), size = r[1].as_int();
+    if (off < 0 || size < 0 || off > kMax || size > kMax - off) throw FormatError("bad data reference");
+    return {std::uint64_t(off), std::uint64_t(size)};
+}
+
+void check_added(const json::Value& node, std::uint32_t crc) {
+    const json::Value* c = node.find("crc");
+    if (c && c->string() != crc_text(crc)) throw FormatError("the package is damaged (checksum mismatch)");
 }
 
 std::string region_of(const std::string& p) {
@@ -295,7 +331,7 @@ std::string region_of(const std::string& p) {
         }
         s = e + 1;
     }
-    if (p.rfind("titles/", 0) == 0 && p.size() > 7 + 17) {
+    if (p.rfind("titles/", 0) == 0 && p.size() > 7 + 17 && p[7 + 8] == '/') {
         const std::string high = p.substr(7, 8);
         if (high == "00050010" || high == "00050030") {
             switch (p[7 + 9 + 5]) {
@@ -337,14 +373,18 @@ std::optional<Bytes> rebuild(const json::Value& node, const BlobReader& blob, co
         if (why) *why = "no stock file on this console";
         return std::nullopt;
     }
-    try {
-        check_crc(node, *stock, path);
-        if (op == "patch") return bps::apply(read_blob(node, blob), *stock);
-        if (op == "archive") return apply_archive(node, *stock, blob);
-    } catch (const FormatError& e) {
-        if (why) *why = e.what();
+    // only a stock file the package wasn't made from is a reason to skip the node; everything after this is the
+    // package's own data, and an error in it means the package is damaged (thrown, so the caller doesn't count it as done)
+    if (!crc_matches(node, *stock)) {
+        try {
+            check_crc(node, *stock, path);
+        } catch (const FormatError& e) {
+            if (why) *why = e.what();
+        }
         return std::nullopt;
     }
+    if (op == "patch") return bps::apply(read_blob(node, blob), *stock);
+    if (op == "archive") return apply_archive(node, *stock, blob);
     throw FormatError(path + ": unknown op \"" + op + "\"");
 }
 
@@ -366,6 +406,7 @@ Bytes create(const std::string& name, const std::string& code, const std::vector
     Builder b{{}, report};
     json::Array files;
     for (const Entry& e : entries) {
+        if (!safe_path(e.path)) throw FormatError("\"" + e.path + "\" is not a path a theme package can have");
         if (e.stocks.empty()) {
             files.push_back(b.add_blob(e.path, "add", e.theme));
             report.added.push_back(e.path);
@@ -379,7 +420,12 @@ Bytes create(const std::string& name, const std::string& code, const std::vector
             if (!node) continue;  // this stock version already is the theme's file: nothing to rebuild
             // check: rebuilding the node from stock must give the theme's contents
             std::string why;
-            const std::optional<Bytes> back = rebuild(*node, b.reader(), &stock, &why);
+            std::optional<Bytes> back;
+            try {
+                back = rebuild(*node, b.reader(), &stock, &why);
+            } catch (const FormatError& err) {
+                why = err.what();
+            }
             if (!back || !same_content(*back, e.theme)) {
                 b.data.resize(mark);  // drop this node's blobs: store the file as one patch instead
                 node = b.add_blob(e.path, "patch", bps::create(stock, e.theme));

@@ -98,6 +98,7 @@ struct Parser {
     std::string_view s;
     std::size_t i = 0;
     std::size_t line = 1;
+    int depth = 0;  // open objects and arrays
 
     [[noreturn]] void fail(const std::string& why) {
         throw FormatError("JSON parse error at line " + std::to_string(line) + ": " + why);
@@ -169,7 +170,15 @@ struct Parser {
         }
         return out;
     }
+    // every level is a recursive call, so a file of brackets would run out of stack
     Value value() {
+        if (depth >= 200) fail("nested too deeply");
+        ++depth;
+        Value v = value_at_depth();
+        --depth;
+        return v;
+    }
+    Value value_at_depth() {
         char c = peek();
         if (c == '{') {
             ++i;
@@ -204,7 +213,7 @@ struct Parser {
         if (s.substr(i, 5) == "false") { i += 5; return Value(false); }
         if (s.substr(i, 4) == "null") { i += 4; return Value(nullptr); }
         std::size_t st = i;
-        while (i < s.size() && (std::strchr("+-0123456789.eE", s[i]) != nullptr)) ++i;
+        while (i < s.size() && s[i] != 0 && (std::strchr("+-0123456789.eE", s[i]) != nullptr)) ++i;
         if (st == i) fail("unexpected character");
         return Value::number(std::string(s.substr(st, i - st)));
     }

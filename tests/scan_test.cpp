@@ -47,14 +47,20 @@ namespace {
 } // namespace
 
 int main(int argc, char **argv) {
-    int failed = 0;
+    int failed = 0, cases = 0;
     for (int a = 1; a < argc; a++) {
         if (strcmp(argv[a], "-v") == 0) {
             gVerbose = true;
             continue;
         }
         const std::string dir = argv[a];
+        cases++;
         std::ifstream c(dir + "/case.txt");
+        if (!c) {
+            printf("FAIL %s: no case.txt\n", dir.c_str());
+            failed++;
+            continue;
+        }
         std::map<std::string, uint32_t> want;
         std::string key, v1, v2;
         uint32_t textSize = 0;
@@ -116,6 +122,10 @@ int main(int argc, char **argv) {
         printf("%s %s\n", bad ? "FAIL" : "ok  ", dir.c_str());
         failed += bad ? 1 : 0;
     }
-    printf("%d failed\n", failed);
+    if (cases == 0) {
+        printf("no cases given: nothing was tested\n");
+        return 1;
+    }
+    printf("%d of %d failed\n", failed, cases);
     return failed ? 1 : 0;
 }

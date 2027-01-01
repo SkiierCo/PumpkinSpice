@@ -101,12 +101,15 @@ Pcm read_wav(ByteView d) {
     while (o + 8 <= d.size()) {
         const std::uint32_t len = le32(d, o + 4);
         if (std::memcmp(d.data() + o, "fmt ", 4) == 0) {
+            if (len < 16) throw FormatError("WAV format chunk is too short");
+            need(d, o + 8, len >= 40 ? 40 : 16, "WAV file is truncated");
             fmt = le16(d, o + 8); ch = le16(d, o + 10); rate = le32(d, o + 12); bits = le16(d, o + 22);
             if (fmt == 0xFFFE && len >= 40) fmt = le16(d, o + 8 + 24);  // WAVE_FORMAT_EXTENSIBLE: sub-format GUID starts with the format code
         } else if (std::memcmp(d.data() + o, "data", 4) == 0) {
             data_off = o + 8; data_len = std::min<std::size_t>(len, d.size() - data_off);
         }
-        o += 8 + len + (len & 1);
+        if (len >= d.size() - o - 8) break;  // the last chunk
+        o += 8 + std::size_t(len) + (len & 1);
     }
     if (fmt != 1 || (bits != 16 && bits != 24) || ch < 1 || !data_off) throw FormatError("WAV must be 16 or 24-bit PCM");
     Pcm p;
@@ -185,12 +188,14 @@ AdpcmChannel encode_adpcm(const std::vector<std::int16_t>& pcm, std::uint32_t lo
 }
 
 std::vector<std::int16_t> decode_adpcm(ByteView data, const std::int16_t coefs[16], std::size_t samples) {
+    if (data.size() / 8 < samples / 14 + (samples % 14 != 0)) throw FormatError("DSP-ADPCM data is shorter than its sample count");
     std::vector<std::int16_t> out(samples);
     int h1 = 0, h2 = 0;
     for (std::size_t i = 0; i < samples; ++i) {
         const std::size_t f = i / 14, t = i % 14;
         const std::uint8_t hdr = data[f * 8];
         const int c = hdr >> 4, s = hdr & 15;
+        if (c > 7) throw FormatError("DSP-ADPCM frame " + std::to_string(f) + " has a bad predictor");
         int nib = (data[f * 8 + 1 + t / 2] >> (t % 2 ? 0 : 4)) & 15;
         if (nib >= 8) nib -= 16;
         const int y = dsp_sample(nib, s, coefs[2 * c], coefs[2 * c + 1], h1, h2);
@@ -211,21 +216,27 @@ Template read_template(ByteView tpl) {
     if (tpl.size() < 0x40 || std::memcmp(tpl.data(), "FSTM", 4) != 0) throw FormatError("template is not a BFSTM");
     Template t;
     const std::uint16_t nblocks = read_u16(tpl, 0x10, true);
+    if (nblocks > 3) throw FormatError("template has more blocks than INFO, SEEK and DATA");  // all the 0x40 byte header holds
     for (std::uint16_t i = 0; i < nblocks; ++i) {
         const std::uint16_t type = read_u16(tpl, 0x14 + 12 * std::size_t(i), true);
         const std::uint32_t off = read_u32(tpl, 0x18 + 12 * std::size_t(i), true), size = read_u32(tpl, 0x1C + 12 * std::size_t(i), true);
         if (type == 0x4000) { t.info_off = off; t.info_size = size; }
         if (type == 0x4002) t.data_off = off;
     }
-    if (!t.info_off || !t.data_off || t.info_off + t.info_size > tpl.size()) throw FormatError("template has no INFO or DATA block");
+    if (!t.info_off || !t.data_off) throw FormatError("template has no INFO or DATA block");
+    need(tpl, t.info_off, t.info_size, "template INFO block is truncated");
     const ByteView info = tpl.subspan(t.info_off, t.info_size);
     const std::size_t body = 8;
     t.si = body + std::size_t(s32be(info, body + 4));
+    need(info, t.si, 0x38, "template stream info is truncated");
     if (info[t.si] != 2) throw FormatError("template codec is not DSP-ADPCM");
     t.channels = info[t.si + 2];
     t.block_size = read_u32(info, t.si + 0x14, true);
     t.spb = read_u32(info, t.si + 0x18, true);
     t.data_start = read_u32(info, t.si + 0x34, true);  // sample data offset inside DATA (after its 8-byte header)
+    if (!t.channels) throw FormatError("template has no channels");
+    if (!t.spb || t.spb % 14 || t.block_size != t.spb / 14 * 8) throw FormatError("template block size does not match its samples per block");
+    if (t.data_start > tpl.size()) throw FormatError("template sample data is out of range");
     return t;
 }
 
@@ -319,6 +330,7 @@ Bytes assemble(ByteView tpl, const Template& t, const std::vector<AdpcmChannel>&
         // between (unlike the GameCube DSP header). Stock BGM_SET_ACS.bfstm has its loop predictor/scale at +0x26,
         // the header of the frame its loop starts in (2026-11-15); with a gain field everything sat 2 bytes late
         // and the stream started and looped with the wrong scale and history (a short glitch at every loop).
+        need(info, a, 0x2E, "template channel info is truncated");
         for (int k = 0; k < 16; ++k) put16(info, a + 2 * std::size_t(k), std::uint16_t(enc[c].coefs[k]));
         put16(info, a + 0x20, enc[c].pred_scale);
         put16(info, a + 0x22, std::uint16_t(enc[c].hist1));

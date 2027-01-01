@@ -5,6 +5,17 @@
 #include <vector>
 
 namespace wiiumenu::yaz0 {
+namespace {
+
+// The size in the header, refused when the data can't hold that much (one byte never gives more than a longest match),
+// so a damaged header doesn't ask for gigabytes.
+std::size_t checked_size(ByteView data) {
+    const std::uint32_t size = read_u32(data, 4, true);
+    if (size > std::uint64_t(data.size()) * 0x111) throw FormatError("Yaz0 stream truncated");
+    return size;
+}
+
+}  // namespace
 
 bool is_yaz0(ByteView data) { return has_magic(data, "Yaz0") && data.size() >= 16; }
 
@@ -12,7 +23,7 @@ std::uint32_t header_alignment(ByteView data) { return is_yaz0(data) ? read_u32(
 
 Bytes decompress(ByteView data, std::size_t max_out) {
     if (!is_yaz0(data)) throw FormatError("not Yaz0");
-    std::size_t size = read_u32(data, 4, true);
+    std::size_t size = checked_size(data);
     if (max_out && max_out < size) size = max_out;
     Bytes out;
     out.reserve(size);
@@ -46,7 +57,7 @@ Bytes decompress(ByteView data, std::size_t max_out) {
 
 Stream::Stream(ByteView data) : src_(data) {
     if (!is_yaz0(data)) throw FormatError("not Yaz0");
-    size_ = read_u32(data, 4, true);
+    size_ = checked_size(data);
 }
 
 std::uint8_t Stream::next() {

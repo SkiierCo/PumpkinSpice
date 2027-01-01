@@ -44,8 +44,10 @@
 #include <cstdlib>
 #include <dirent.h>
 #include <map>
+#include <new>
 #include <notifications/notifications.h>
 #include <set>
+#include <stdexcept>
 #include <sys/stat.h>
 #include <unistd.h>
 #include <wups/storage.h>
@@ -88,6 +90,12 @@ namespace {
         struct stat st {};
         return stat(path.c_str(), &st) == 0 && !S_ISDIR(st.st_mode);
     }
+
+    // The SD card or the memory let the prep down, not the song: nothing is recorded, so the next Menu start tries again.
+    // (A FormatError is the file itself, which reads the same every time.)
+    struct RetryError : std::runtime_error {
+        using std::runtime_error::runtime_error;
+    };
 
     // size and time of a file, "" if it isn't there
     std::string Stamp(const std::string &path) {
@@ -141,7 +149,8 @@ namespace {
         if (!f) {
             return false;
         }
-        const bool ok = (size == 0 || fwrite(data, 1, size, f) == size) && fclose(f) == 0;
+        const bool written = size == 0 || fwrite(data, 1, size, f) == size;
+        const bool ok      = (fclose(f) == 0) && written; // closed either way
         if (!ok) {
             unlink(part.c_str());
             return false;
@@ -176,13 +185,17 @@ namespace {
         return out;
     }
 
-    void WriteRecord(const std::string &name, const std::vector<std::string> &lines) {
+    bool WriteRecord(const std::string &name, const std::vector<std::string> &lines) {
         std::string t;
         for (const auto &l : lines) {
             t += l + "\n";
         }
-        WriteText(Cache("records/" + name + ".txt"), t);
+        return WriteText(Cache("records/" + name + ".txt"), t);
     }
+
+    // Something that didn't fit in memory is tried at this many Menu starts, then not again until its file changes (or a
+    // newer build): the memory is about the same at every start.
+    constexpr int kMemoryTries = 3;
 
     // 64-bit FNV-1a, for telling songs apart by their audio
     struct Hash {
@@ -249,7 +262,7 @@ namespace {
         std::string folder;  // the folder holding cafe_barista_men.bfsar (and stream/BGM_MEN.bfstm for a streamed one)
         std::string archive; // folder + "/" + kArchive
         std::string volume;  // its music-volume.txt
-        std::string label;   // folder name for spotting the same song: the theme, or the music folder song's own folder
+        std::string label;   // name for spotting the same song: the theme, or the music folder song's folder path ("A - B")
     };
 
     std::string Lower(std::string s) {
@@ -295,7 +308,7 @@ namespace {
         for (const auto &n : names) {
             const std::string folder = dir + "/" + n, label = prefix.empty() ? n : prefix + " - " + n;
             if (IsFile(folder + "/" + kArchive)) {
-                out.push_back({"track - " + label, "", folder, folder + "/" + kArchive, folder + "/" + kVolumeFile, n});
+                out.push_back({"track - " + label, "", folder, folder + "/" + kArchive, folder + "/" + kVolumeFile, label});
             } else if (depth < 3) {
                 FindTracks(folder, label, depth + 1, out);
             }
@@ -313,6 +326,17 @@ namespace {
         }
         FindTracks(MUSIC_PATH, "", 1, out);
         return out;
+    }
+
+    // size and time of a source's archive, and of the stream next to it if there is one
+    std::string SourceStamp(const std::string &folder) {
+        const std::string stream = Stamp(folder + "/stream/BGM_MEN.bfstm");
+        return Stamp(folder + "/" + kArchive) + (stream.empty() ? "" : " + " + stream);
+    }
+
+    // whether a stream file is all there: its header says how long it is, and it has a length to play
+    bool StreamComplete(wiiumenu::ByteView b) {
+        return b.size() >= 0x40 && wiiumenu::read_u32(b, 0x0C, true) <= b.size() && StreamLength(b) != 0;
     }
 
     // where a theme's menus come from: its own archive, or "" for the console's own (themes without one)
@@ -358,10 +382,14 @@ namespace {
                 return {};
             }
             const bfsar::File &f = a.files[tv->file];
-            if (!f.external && f.offset && f.magic == "FSTM" && *f.offset + f.size <= sar.size()) {
+            if (!f.external && f.offset && f.magic == "FSTM" && *f.offset <= sar.size() && f.size <= sar.size() - *f.offset) {
                 // stored inside the archive: copied out once, like a wave 302 song (only one sound can stream it from
                 // inside the archive, and shuffle plays it through both music sounds)
                 const wiiumenu::ByteView inside(sar.data() + *f.offset, f.size);
+                if (!StreamComplete(inside)) {
+                    SDLOG("music: %s: the stream inside the archive is cut off or damaged", s.name.c_str());
+                    return {};
+                }
                 Hash h;
                 h.Add(inside.data(), inside.size());
                 const SongInfo info{"inside", h.Hex('s'), StreamLength(inside)};
@@ -369,7 +397,7 @@ namespace {
                 if (IsFile(file)) {
                     SDLOG("music: %s: same song as songs/%s.bfstm", s.name.c_str(), info.id.c_str());
                 } else if (!WriteAll(file, inside.data(), inside.size())) {
-                    throw FormatError("couldn't write the song to the SD card");
+                    throw RetryError("couldn't write the song to the SD card");
                 } else {
                     SDLOG("music: %s: stream inside the archive, %u bytes copied out", s.name.c_str(), (unsigned) inside.size());
                 }
@@ -378,7 +406,14 @@ namespace {
             const std::string file = s.folder + "/stream/BGM_MEN.bfstm";
             const bool own         = f.external && f.path == "stream/BGM_MEN.bfstm";
             Bytes stream;
-            if (!own || !ReadAll(file, stream)) {
+            if (!own || !IsFile(file)) {
+                return {};
+            }
+            if (!ReadAll(file, stream)) {
+                throw RetryError("couldn't read stream/BGM_MEN.bfstm");
+            }
+            if (!StreamComplete(stream)) {
+                SDLOG("music: %s: stream/BGM_MEN.bfstm is cut off or damaged", s.name.c_str());
                 return {};
             }
             Hash h;
@@ -421,7 +456,7 @@ namespace {
         opt.loop           = true;
         const Bytes stream = bfstm::write_adpcm(tpl, w.adpcm, w.samples, w.sample_rate, opt);
         if (!WriteAll(file, stream.data(), stream.size())) {
-            throw FormatError("couldn't write the song to the SD card");
+            throw RetryError("couldn't write the song to the SD card");
         }
         SDLOG("music: %s: song %u ch, %u Hz, %u samples, stream %u bytes", s.name.c_str(), (unsigned) w.adpcm.size(),
               (unsigned) w.sample_rate, (unsigned) w.samples, (unsigned) stream.size());
@@ -456,7 +491,7 @@ namespace {
             out = bfsar::stream_music(sar, v.tv, v.drc);
         }
         if (!WriteAll(Cache("menus/" + name + ".bfsar"), out.data(), out.size())) {
-            throw FormatError("couldn't write the sound archive to the SD card");
+            throw RetryError("couldn't write the sound archive to the SD card");
         }
     }
 
@@ -476,7 +511,7 @@ namespace {
         std::vector<Song> out;
         for (const auto &src : sources) {
             const auto r = ReadRecord(src.name, 4);
-            if (r[0] != Stamp(src.archive) || (r[1] != "wave" && r[1] != "stream" && r[1] != "inside") || r[2].empty()) {
+            if (r[0] != SourceStamp(src.folder) || (r[1] != "wave" && r[1] != "stream" && r[1] != "inside") || r[2].empty()) {
                 continue;
             }
             const std::string stream = r[1] == "stream" ? src.folder + "/stream/BGM_MEN.bfstm" : Cache("songs/" + r[2] + ".bfstm");
@@ -529,13 +564,14 @@ namespace {
                 if (!c->theme.empty()) {
                     continue; // themes are never touched
                 }
-                if (IsFile(c->volume) && !IsFile(keep->volume)) {
-                    if (rename(c->volume.c_str(), keep->volume.c_str()) == 0) {
+                const bool gone = unlink(c->archive.c_str()) == 0;
+                if (gone && IsFile(c->volume)) { // (still there with its song if that couldn't be deleted)
+                    if (IsFile(keep->volume)) {
+                        unlink(c->volume.c_str());
+                    } else if (rename(c->volume.c_str(), keep->volume.c_str()) == 0) {
                         SDLOG("music: %s: music-volume.txt moved to %s", c->name.c_str(), keep->name.c_str());
                     }
                 }
-                const bool gone = unlink(c->archive.c_str()) == 0;
-                unlink(c->volume.c_str());
                 rmdir(c->folder.c_str()); // only works when it's empty
                 unlink(Cache("records/" + c->name + ".txt").c_str());
                 SDLOG("music: %s is the same song as %s: %s", c->name.c_str(), keep->name.c_str(),
@@ -619,7 +655,7 @@ namespace {
     std::string Fingerprint(const std::vector<std::string> &themes, const std::vector<Source> &s) {
         std::string f = std::string("format\t") + kRecordFormat + "\n"; // a newer build looks at everything once
         for (const auto &src : s) {
-            f += "src\t" + src.name + "\t" + Stamp(src.archive) + "\t" + Stamp(src.volume) + "\n";
+            f += "src\t" + src.name + "\t" + SourceStamp(src.folder) + "\t" + Stamp(src.volume) + "\n";
         }
         for (const auto &t : themes) {
             const std::string from = MenuSource(t);
@@ -686,6 +722,13 @@ namespace {
         }
     }
 
+    // The record of a menu that can't be made, from this archive: {"failed", stamp, format}. Not tried again until the
+    // archive changes.
+    bool MenuFailed(const std::string &name, const std::string &stamp) {
+        const auto r = ReadRecord("menu - " + name, 3);
+        return r[0] == "failed" && r[1] == stamp && r[2] == kRecordFormat;
+    }
+
     // Whether the song's stream file and the theme's archive for its volume are both there. Only these two are checked:
     // for one that's gone (deleted by hand) the index is dropped, so the next start looks at everything again.
     bool SongFilesThere(const Ready &r, const std::string &theme) {
@@ -694,6 +737,10 @@ namespace {
             return true;
         }
         SDLOG("music: \"%s\" isn't ready after all (%s missing)", r.name.c_str(), IsFile(r.stream) ? menu.c_str() : r.stream.c_str());
+        const std::string from = MenuSource(theme).empty() ? Cache("default.bfsar") : MenuSource(theme);
+        if (IsFile(r.stream) && MenuFailed(MenuName(theme, r.volume), Stamp(from))) {
+            return false; // it can't be made, so looking again wouldn't help
+        }
         unlink(Cache("index.txt").c_str());
         return false;
     }
@@ -709,6 +756,9 @@ namespace {
         }
         [[maybe_unused]] const unsigned song = Ms(start);
         if (!AddFileLayer("sound archive", target + kArchive, menu)) {
+            // the song layer alone would play the song through a streamed theme's own archive, at that theme's volume
+            ContentRedirection_RemoveFSLayer(gLayerHandles.back());
+            gLayerHandles.pop_back();
             SDLOG("music: the theme's own archive and music stay");
             return false;
         }
@@ -717,14 +767,19 @@ namespace {
         return true;
     }
 
-    void SaveIndex(const std::string &fingerprint, const std::vector<Song> &songs) {
+    // `complete`: false when something has to be tried again, so no index is kept and the next start looks at everything
+    void SaveIndex(const std::string &fingerprint, const std::vector<Song> &songs, bool complete) {
         sReady.clear();
         std::string t = fingerprint + "--\n";
         for (const Song &s : songs) {
             sReady.push_back({s.name, s.stream, s.volume});
             t += s.name + "\t" + s.stream + "\t" + std::to_string(s.volume.tv) + "\t" + std::to_string(s.volume.drc) + "\n";
         }
-        WriteText(Cache("index.txt"), t);
+        if (complete) {
+            WriteText(Cache("index.txt"), t);
+        } else {
+            unlink(Cache("index.txt").c_str());
+        }
     }
 } // namespace
 
@@ -745,7 +800,7 @@ void PrepareMusic(const std::vector<std::string> &themes) {
         // "no song" record from a build that knew fewer kinds of song (records carry kRecordFormat since the "inside"
         // kind: a cafe with its stream inside it was "none" before)
         const auto r = ReadRecord(src.name, 5);
-        if (r[0] != Stamp(src.archive) || (r[1] != "none" && (r[2].empty() || r[3].empty())) || (r[1] == "none" && r[4] != kRecordFormat)) {
+        if (r[0] != SourceStamp(src.folder) || (r[1] != "none" && (r[2].empty() || r[3].empty())) || (r[1] == "none" && r[4] != kRecordFormat)) {
             todo.push_back(&src);
         }
     }
@@ -767,17 +822,29 @@ void PrepareMusic(const std::vector<std::string> &themes) {
     }
     // the console's own archive and stream, read before any layer is in place
     if (baseMissing) {
-        Bytes b;
-        if (!ReadAll(kConsoleArchive, b) || !WriteAll(Cache("default.bfsar"), b.data(), b.size()) || !ReadAll(kConsoleTemplate, b) ||
-            !WriteAll(Cache("BGM_SET_ACS.bfstm"), b.data(), b.size())) {
+        bool copied = false;
+        try {
+            Bytes b;
+            copied = ReadAll(kConsoleArchive, b) && WriteAll(Cache("default.bfsar"), b.data(), b.size()) && ReadAll(kConsoleTemplate, b) &&
+                     WriteAll(Cache("BGM_SET_ACS.bfstm"), b.data(), b.size());
+        } catch (const std::bad_alloc &) {
+            SDLOG("music: not enough memory for the console's own sound files");
+        }
+        if (!copied) {
             SDLOG("music: couldn't copy the console's own sound files: Shuffle music stays off this time");
             ScreenDeInit();
             return;
         }
     }
+    bool complete = true; // false: something failed that may work at the next Menu start
     if (!todo.empty()) {
         Bytes tpl;
-        if (!ReadAll(Cache("BGM_SET_ACS.bfstm"), tpl)) {
+        bool haveTemplate = false;
+        try {
+            haveTemplate = ReadAll(Cache("BGM_SET_ACS.bfstm"), tpl);
+        } catch (const std::bad_alloc &) {
+        }
+        if (!haveTemplate) {
             SDLOG("music: couldn't read BGM_SET_ACS.bfstm");
             ScreenDeInit();
             return;
@@ -787,18 +854,35 @@ void PrepareMusic(const std::vector<std::string> &themes) {
             if (screen) {
                 DrawPreparing(n, total);
             }
-            const std::string stamp = Stamp(src->archive);
+            const std::string stamp = SourceStamp(src->folder);
             SongInfo song;
             try {
                 Bytes sar;
                 if (!ReadAll(src->archive, sar)) {
-                    throw FormatError("couldn't read " + kArchive);
+                    throw RetryError("couldn't read " + kArchive);
                 }
                 song = MakeSong(*src, sar, tpl);
+            } catch (const std::bad_alloc &) {
+                // the record: {stamp, "retry", tries so far}, read as a song still to do
+                const auto r    = ReadRecord(src->name, 3);
+                const int tries = (r[0] == stamp && r[1] == "retry" ? std::atoi(r[2].c_str()) : 0) + 1;
+                SDLOG("music: %s: not enough memory (try %d of %d)", src->name.c_str(), tries, kMemoryTries);
+                if (tries < kMemoryTries) {
+                    WriteRecord(src->name, {stamp, "retry", std::to_string(tries)});
+                    complete = false;
+                    continue;
+                }
+            } catch (const RetryError &e) {
+                SDLOG("music: %s: %s, tried again at the next Menu start", src->name.c_str(), e.what());
+                complete = false;
+                continue;
             } catch (const std::exception &e) {
                 SDLOG("music: %s: %s", src->name.c_str(), e.what());
             }
-            WriteRecord(src->name, {stamp, song.kind, song.id, std::to_string(song.ms), kRecordFormat});
+            if (!WriteRecord(src->name, {stamp, song.kind, song.id, std::to_string(song.ms), kRecordFormat})) {
+                SDLOG("music: %s: its record couldn't be written, tried again at the next Menu start", src->name.c_str());
+                complete = false;
+            }
             SDLOG("music: %s: %s %s %u ms", src->name.c_str(), song.kind.c_str(), song.id.c_str(), (unsigned) song.ms);
         }
     }
@@ -824,7 +908,7 @@ void PrepareMusic(const std::vector<std::string> &themes) {
         const std::string from = MenuSource(t).empty() ? Cache("default.bfsar") : MenuSource(t);
         for (const Volume &v : volumes) {
             const std::string name = MenuName(t, v);
-            if (needed.insert(name).second && (ReadRecord("menu - " + name, 1)[0] != Stamp(from) || !IsFile(Cache("menus/" + name + ".bfsar")))) {
+            if (needed.insert(name).second && !MenuFailed(name, Stamp(from)) && (ReadRecord("menu - " + name, 1)[0] != Stamp(from) || !IsFile(Cache("menus/" + name + ".bfsar")))) {
                 menus.push_back({t, v});
             }
         }
@@ -846,21 +930,34 @@ void PrepareMusic(const std::vector<std::string> &themes) {
             if (loaded != from) {
                 loaded.clear();
                 if (!ReadAll(from, sar)) {
-                    throw FormatError("couldn't read " + from);
+                    throw RetryError("couldn't read " + from);
                 }
                 loaded = from;
             }
             MakeMenu(name, sar, v);
-            WriteRecord("menu - " + name, {Stamp(from)});
+            complete = WriteRecord("menu - " + name, {Stamp(from)}) && complete;
             SDLOG("music: menu %s ready", name.c_str());
+        } catch (const std::bad_alloc &) {
+            const auto r    = ReadRecord("menu - " + name, 3); // {"retry", stamp, tries so far}
+            const int tries = (r[0] == "retry" && r[1] == Stamp(from) ? std::atoi(r[2].c_str()) : 0) + 1;
+            SDLOG("music: menu %s: not enough memory (try %d of %d)", name.c_str(), tries, kMemoryTries);
+            if (tries < kMemoryTries) {
+                WriteRecord("menu - " + name, {"retry", Stamp(from), std::to_string(tries)});
+                complete = false;
+            } else {
+                WriteRecord("menu - " + name, {"failed", Stamp(from), kRecordFormat});
+            }
+        } catch (const RetryError &e) {
+            SDLOG("music: menu %s: %s, tried again at the next Menu start", name.c_str(), e.what());
+            complete = false;
         } catch (const std::exception &e) {
             SDLOG("music: menu %s: %s", name.c_str(), e.what());
-            WriteRecord("menu - " + name, {"failed"});
+            WriteRecord("menu - " + name, {"failed", Stamp(from), kRecordFormat});
         }
     }
     DeleteUnused(s, songs, needed);
     WriteVolumeFiles(songs);
-    SaveIndex(Fingerprint(themes, s), songs);
+    SaveIndex(Fingerprint(themes, s), songs, complete);
     if (screen) {
         ScreenDeInit();
     }
@@ -920,7 +1017,7 @@ bool ThemeHasOwnSong(const std::string &theme) {
         return false;
     }
     const auto r = ReadRecord("theme - " + theme, 2); // the theme's record: stamp, kind (Sources' name for it)
-    return r[0] == Stamp(archive) && (r[1] == "wave" || r[1] == "stream" || r[1] == "inside");
+    return r[0] == SourceStamp(std::string(THEMES_PATH) + "/" + theme + kSoundDir) && (r[1] == "wave" || r[1] == "stream" || r[1] == "inside");
 }
 
 std::vector<std::string> MusicSongs() {

@@ -39,6 +39,8 @@ ON_APPLICATION_START() {
         return;
     }
     SDLOG("=== Wii U Menu start %016llX, PumpkinSpice %s, enabled %d", OSGetTitleID(), VERSION_FULL, gPumpkinSpiceEnabled);
+    // taken at every Menu start, so a restart while PumpkinSpice is off doesn't count for a later one
+    const bool restartedByPlugin = TakeRestartedByPlugin();
     if (!gPumpkinSpiceEnabled) {
         DEBUG_FUNCTION_LINE("PumpkinSpice is disabled");
         SwitchOnStyleMiiU(); // if PumpkinSpice switched it off, it loads again from the next boot
@@ -52,9 +54,8 @@ ON_APPLICATION_START() {
         // start" shows it at the later starts too, but not when shuffle picks the theme or when the config menu
         // restarted the Menu (the setting that changed just chose the theme). Shuffle music and the Music list work
         // either way.
-        const bool restartedByPlugin = TakeRestartedByPlugin();
-        static bool sSelected        = false;
-        static bool sWithoutTheme    = false;  // B in the selector
+        static bool sSelected     = false;
+        static bool sWithoutTheme = false;     // B in the selector
         static std::string sActiveAtSelection; // the config menu's theme then
         static bool sShuffleAtSelection = false;
         if (!sSelected) {
